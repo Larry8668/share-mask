@@ -1,8 +1,10 @@
 import AppKit
 
 /// Once-a-day check for a newer GitHub release. This is sharemask's ONLY network request: one
-/// unauthenticated GET to api.github.com for the latest release's tag. Nothing about the user or
-/// the screen is sent. Disable it under Settings ▸ Check for updates.
+/// unauthenticated GET to api.github.com for the latest release's tag (if GitHub's API refuses —
+/// it allows 60 unauthenticated requests an hour per network — a HEAD of the github.com "latest
+/// release" page, whose redirect names the tag). Nothing about the user or the screen is sent.
+/// Disable it under Settings ▸ Check for updates.
 ///
 /// Updating: if the app was installed with Homebrew, "Update now" writes a small .command script
 /// and opens it in Terminal (visible progress, no Automation permission needed): it quits
@@ -35,6 +37,7 @@ final class UpdateChecker {
 
     func start() {
         guard enabled, timer == nil else { return }
+        guard !CommandLine.arguments.contains("--script") else { return }   // test runs: no network
         DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in self?.check() }  // daily, automatic
         timer = Timer.scheduledTimer(withTimeInterval: 24 * 3600, repeats: true) { [weak self] _ in self?.check() }
     }
@@ -59,7 +62,36 @@ final class UpdateChecker {
                 let latest = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
                 result = UpdateChecker.isNewer(latest, than: UpdateChecker.currentVersion) ? .available(latest) : .upToDate(latest)
             } else {
-                result = .failed("HTTP \((resp as? HTTPURLResponse)?.statusCode ?? 0)")
+                // Rate-limited (403/429) or an odd reply: ask the website instead.
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                Log.info("update check: GitHub API said HTTP \(code) → trying the release page")
+                self?.checkViaReleasePage(apiCode: code)
+                return
+            }
+            DispatchQueue.main.async {
+                self?.status = result
+                Log.info("update check: \(result)")
+                self?.onChange?()
+            }
+        }.resume()
+    }
+
+    /// github.com/<repo>/releases/latest redirects to …/releases/tag/v<version>; not rate-limited
+    /// like the API.
+    private func checkViaReleasePage(apiCode: Int) {
+        var req = URLRequest(url: URL(string: "https://github.com/\(UpdateChecker.repo)/releases/latest")!)
+        req.httpMethod = "HEAD"
+        req.setValue("sharemask/\(UpdateChecker.currentVersion)", forHTTPHeaderField: "User-Agent")
+        req.timeoutInterval = 15
+        URLSession.shared.dataTask(with: req) { [weak self] _, resp, error in
+            let result: Status
+            if let r = resp as? HTTPURLResponse, r.statusCode == 200, let url = r.url,
+               url.path.contains("/releases/tag/") {
+                let tag = url.lastPathComponent
+                let latest = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
+                result = UpdateChecker.isNewer(latest, than: UpdateChecker.currentVersion) ? .available(latest) : .upToDate(latest)
+            } else {
+                result = .failed(error?.localizedDescription ?? "HTTP \(apiCode)")
             }
             DispatchQueue.main.async {
                 self?.status = result
