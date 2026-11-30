@@ -76,6 +76,20 @@ final class AppLocker {
         return ids
     }
 
+    /// A normal-size window of unknown type with nothing in it (a popup still opening, or a leftover).
+    private static func isEmptyBox(_ w: AXUIElement) -> Bool {
+        var v: CFTypeRef?, sub: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(w, kAXSizeAttribute as CFString, &v) == .success, let s = v,
+              CFGetTypeID(s) == AXValueGetTypeID() else { return false }
+        var size = CGSize.zero
+        AXValueGetValue(s as! AXValue, .cgSize, &size)
+        guard size.width >= 40 && size.height >= 40,
+              AXUIElementCopyAttributeValue(w, kAXSubroleAttribute as CFString, &sub) == .success,
+              (sub as? String) == kAXUnknownSubrole as String else { return false }
+        var n: CFIndex = 0
+        return AXUIElementGetAttributeValueCount(w, kAXChildrenAttribute as CFString, &n) == .success && n == 0
+    }
+
     private static func isRealWindow(_ w: AXUIElement) -> Bool {
         var v: CFTypeRef?
         guard AXUIElementCopyAttributeValue(w, kAXSizeAttribute as CFString, &v) == .success, let s = v,
@@ -353,7 +367,7 @@ final class AppLocker {
 
     private func relockReopened(_ app: NSRunningApplication, _ b: String, via: String) {
         relock(b, reason: "reopened after its window was closed (\(via))")
-        hide(app)
+        hideSoon(b)
         promptUnlock(app)
     }
 
@@ -469,7 +483,7 @@ final class AppLocker {
                 let closedFor = zeroSince[b].map { Date().timeIntervalSince($0) } ?? 0
                 if config.closeDelay(for: b) == 0 || closedFor >= Double(config.closeDelay(for: b)) {
                     relock(b, reason: "reopened after its window was closed")
-                    hide(app)
+                    hideSoon(b)
                     promptUnlock(app)
                     return
                 }
@@ -477,7 +491,7 @@ final class AppLocker {
             if activated { unlocked[b] = Date() }
             return
         }
-        for a in family(b) { hide(a) }
+        hideSoon(b)
         if event.processIdentifier != app.processIdentifier { hide(event) }
         if activated && card.subjectShowing != b { promptUnlock(app) }
     }
@@ -598,7 +612,10 @@ final class AppLocker {
             if windows == nil { windows = LockShield.onScreenWindows() }
             if fighting.contains(b) { shield.cover(b, apps: fam, windows: windows); continue }
             let showing = fam.filter { !$0.isHidden && AppLocker.canHide($0) }
-            if !showing.isEmpty { showing.forEach(hide); continue }
+            if !showing.isEmpty {
+                if heldSince[b] != nil { shield.cover(b, apps: fam, windows: windows) } else { showing.forEach(hide) }
+                continue
+            }
             // Counted as hidden, but its window can still be on screen: a hide that didn't take
             // (it was launching or activating), seen with WhatsApp behind the lock card. Cover it.
             if let t = lastHideAt[b], Date().timeIntervalSince(t) < AppLocker.hideSettle { continue }
@@ -609,6 +626,67 @@ final class AppLocker {
                              : "app lock: \(b) window gone → cover removed")
             }
         }
+    }
+
+    // MARK: Hide held back while a popup finishes
+
+    /// Locked apps that were just activated and are covered, not yet hidden: hiding an app in the
+    /// middle of opening a popup (WhatsApp's chat popup after "Open in app" on a link) leaves that
+    /// popup on screen as an empty box for good. So: cover at once, hide once the popup is gone.
+    private var heldSince: [String: Date] = [:]
+    private var holdTimer: Timer?
+    static let holdMin: TimeInterval = 0.8, holdMax: TimeInterval = 5
+
+    private func hideSoon(_ b: String) {
+        let fam = family(b)
+        guard !fighting.contains(b), fam.contains(where: { AppLocker.canHide($0) && !$0.isHidden }) else {
+            fam.forEach(hide); return
+        }
+        if heldSince[b] == nil {
+            heldSince[b] = Date()
+            Log.info("app lock: \(b) came up while locked → covered; hiding it once anything it's opening has finished")
+        }
+        shield.cover(b, apps: fam)
+        if holdTimer == nil {
+            holdTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in self?.holdTick() }
+        }
+    }
+
+    private func holdTick() {
+        for (b, since) in heldSince {
+            let fam = family(b)
+            if unlocked[b] != nil || fam.isEmpty || !isActive { heldSince[b] = nil; continue }
+            shield.cover(b, apps: fam)   // windows it opens meanwhile are covered within 0.1 s
+            let held = Date().timeIntervalSince(since)
+            let popup = hasEmptyWindowOnScreen(fam)
+            guard held >= AppLocker.holdMax || (held >= AppLocker.holdMin && !popup) else { continue }
+            heldSince[b] = nil
+            Log.info("app lock: \(b) hiding now (\(String(format: "%.1f", held)) s\(popup ? ", popup still open" : ""))")
+            fam.forEach(hide)
+        }
+        if heldSince.isEmpty { holdTimer?.invalidate(); holdTimer = nil }
+    }
+
+    /// An on-screen window of these apps that Accessibility sees as empty and of unknown type: a
+    /// popup that's still opening (or a leftover box).
+    private func hasEmptyWindowOnScreen(_ fam: [NSRunningApplication]) -> Bool {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return false }
+        let pids = Set(fam.map(\.processIdentifier))
+        let onScreen = Set(list.compactMap { w -> CGWindowID? in
+            guard let pid = w[kCGWindowOwnerPID as String] as? pid_t, pids.contains(pid) else { return nil }
+            return w[kCGWindowNumber as String] as? UInt32
+        })
+        guard !onScreen.isEmpty else { return false }
+        for pid in pids {
+            var value: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(AXUIElementCreateApplication(pid), kAXWindowsAttribute as CFString, &value) == .success,
+                  let wins = value as? [AXUIElement] else { continue }
+            for w in wins where AppLocker.isEmptyBox(w) {
+                var id: CGWindowID = 0
+                if _AXUIElementGetWindow(w, &id) == .success, onScreen.contains(id) { return true }
+            }
+        }
+        return false
     }
 
     private func hide(_ app: NSRunningApplication) {
