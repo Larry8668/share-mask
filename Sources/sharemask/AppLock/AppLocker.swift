@@ -366,8 +366,9 @@ final class AppLocker {
     }
 
     private func relockReopened(_ app: NSRunningApplication, _ b: String, via: String) {
-        relock(b, reason: "reopened after its window was closed (\(via))")
+        // Hold first: relock() runs enforce(), which would otherwise hide it on the spot.
         hideSoon(b)
+        relock(b, reason: "reopened after its window was closed (\(via))")
         promptUnlock(app)
     }
 
@@ -482,8 +483,8 @@ final class AppLocker {
             } else if activated, hadWindow.contains(b), !inGrace(b), config.closeDelay(for: b) >= 0, windowCount(app) == 0 {
                 let closedFor = zeroSince[b].map { Date().timeIntervalSince($0) } ?? 0
                 if config.closeDelay(for: b) == 0 || closedFor >= Double(config.closeDelay(for: b)) {
+                    hideSoon(b)   // before relock(): its enforce() would hide it on the spot
                     relock(b, reason: "reopened after its window was closed")
-                    hideSoon(b)
                     promptUnlock(app)
                     return
                 }
