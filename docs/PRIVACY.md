@@ -13,8 +13,9 @@ What sharemask stores, what it sends, and where its logs are.
 ## Network use
 
 sharemask makes exactly one kind of network request: once a day (and when you click "Check for
-updates now") it asks `api.github.com` for the latest release tag of this repo. Nothing about you or
-your screen is sent. Turn the daily check off under Settings ▸ Check for updates daily.
+updates now") it asks `api.github.com` for the latest release tag of this repo. If GitHub's API
+turns it away (it allows 60 unauthenticated requests an hour per network), it asks the repo's
+"latest release" page on `github.com` instead. Nothing about you or your screen is sent. Turn the daily check off under Settings ▸ Check for updates daily.
 
 ## Logs
 
