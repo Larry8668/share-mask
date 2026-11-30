@@ -59,6 +59,9 @@ Lock apps on your own screen, so someone using your unlocked Mac can't open them
 - **Leftover empty windows.** Only windows that macOS Accessibility lists as the app's windows count.
   Some apps leave empty boxes on screen that aren't real windows; they no longer keep the app
   unlocked. Locking hides them along with the app.
+- **Apps opened from a link while locked** are covered first and hidden a moment later, once the
+  window or popup they were opening has finished (at most 5 s). Hiding an app mid-popup can leave
+  that popup stuck on screen as an empty box.
 - **Apps whose window comes from a helper.** Steam's store and library window belongs to a background
   process, "Steam Helper" (`com.valvesoftware.steam.helper`), which macOS won't hide. A helper whose
   bundle ID extends a locked app's (`<app id>.<something>`) counts as that app:
