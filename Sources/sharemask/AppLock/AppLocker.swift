@@ -82,7 +82,16 @@ final class AppLocker {
               CFGetTypeID(s) == AXValueGetTypeID() else { return true }   // size unknown: count it
         var size = CGSize.zero
         AXValueGetValue(s as! AXValue, .cgSize, &size)
-        return size.width >= 40 && size.height >= 40
+        guard size.width >= 40 && size.height >= 40 else { return false }
+        // Empty leftover boxes (an app's popup that never got content) show up as windows of
+        // unknown type with nothing inside; a real window always has contents (at least its buttons).
+        var sub: CFTypeRef?
+        if AXUIElementCopyAttributeValue(w, kAXSubroleAttribute as CFString, &sub) == .success,
+           (sub as? String) == kAXUnknownSubrole as String {
+            var n: CFIndex = 0
+            if AXUIElementGetAttributeValueCount(w, kAXChildrenAttribute as CFString, &n) == .success, n == 0 { return false }
+        }
+        return true
     }
 
     private func familyPIDs(_ app: NSRunningApplication) -> Set<pid_t> {
