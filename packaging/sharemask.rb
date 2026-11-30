@@ -9,8 +9,8 @@
 # updates) but is not notarised, so Gatekeeper would refuse the quarantined download. The
 # postflight below removes the quarantine attribute (Homebrew 7 dropped --no-quarantine).
 cask "sharemask" do
-  version "0.2.21"
-  sha256 "0edb1c2bb340309fd5ec3eef2dd2d6c5b3bcf364660957384ff1e9a542941e2e"
+  version "0.2.22"
+  sha256 "061d2402f5b8699602246302489d88c7e3ce3d46b33ebc894e80e69dbc82b599"
 
   url "https://github.com/Larry8668/share-mask/releases/download/v#{version}/sharemask-#{version}.zip"
   name "sharemask"

@@ -459,7 +459,13 @@ final class AppLocker {
             // Reopened after its window was closed: clicking the Dock icon activates the app BEFORE it
             // draws a new window, so "activated with no windows" means closed-then-reopened. Lock now,
             // however quickly it was reopened.
-            if activated, hadWindow.contains(b), !inGrace(b), config.closeDelay(for: b) >= 0, windowCount(app) == 0 {
+            // Not when its window is just on another desktop: switching back to it (e.g. "Open in app"
+            // from a browser on another desktop) activates it before its desktop is shown, so it
+            // reads as 0 windows for a moment. That relocked it, and the hide cut off the popup it
+            // was opening, leaving an empty box on screen.
+            if activated, awayOnOtherSpace.contains(b) || isOnAnotherDesktop(app) {
+                Log.info("app lock: \(b) activated while its window is on another desktop → still unlocked")
+            } else if activated, hadWindow.contains(b), !inGrace(b), config.closeDelay(for: b) >= 0, windowCount(app) == 0 {
                 let closedFor = zeroSince[b].map { Date().timeIntervalSince($0) } ?? 0
                 if config.closeDelay(for: b) == 0 || closedFor >= Double(config.closeDelay(for: b)) {
                     relock(b, reason: "reopened after its window was closed")
