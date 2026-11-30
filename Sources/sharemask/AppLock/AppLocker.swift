@@ -1,4 +1,8 @@
 import AppKit
+
+/// Private but long-stable AX call: the window-server ID behind an Accessibility window.
+@_silgen_name("_AXUIElementGetWindow")
+func _AXUIElementGetWindow(_ element: AXUIElement, _ id: UnsafeMutablePointer<CGWindowID>) -> AXError
 import ApplicationServices
 import CGSPrivate
 
@@ -36,6 +40,15 @@ final class AppLocker {
     /// are checked for "on another desktop" (apps have hidden helper windows on other Spaces —
     /// checking any window gave a false "away" for Activity Monitor after a real close).
     private var visibleWindowIDs: [String: Set<CGWindowID>] = [:]
+    /// Window-server IDs of windows Accessibility listed for the app since it was unlocked. Only
+    /// these count as "still on screen": WhatsApp can leave empty frosted boxes on screen (after a
+    /// wa.me link) that Accessibility doesn't list; counting them kept it unlocked for good.
+    private var axWindowIDs: [String: Set<CGWindowID>] = [:]
+    /// When Accessibility first said 0 while the window server still showed a window.
+    private var glitchSince: [String: Date] = [:]
+    /// Longest a "0 windows but one on screen" glitch is believed.
+    static let glitchLimit: TimeInterval = 10
+    private var lastGhostNote: [String: Set<CGWindowID>] = [:]
 
     /// The app's normal-size windows that the window server shows on screen right now.
     private func onScreenWindowIDs(_ app: NSRunningApplication) -> Set<CGWindowID> {
@@ -48,6 +61,21 @@ final class AppLocker {
         }
         return ids
     }
+    /// Window-server IDs of the app family's real Accessibility windows (empty if unknown).
+    private func currentAXWindowIDs(_ app: NSRunningApplication) -> Set<CGWindowID> {
+        var ids = Set<CGWindowID>()
+        for pid in familyPIDs(app) {
+            var value: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(AXUIElementCreateApplication(pid), kAXWindowsAttribute as CFString, &value) == .success,
+                  let wins = value as? [AXUIElement] else { continue }
+            for w in wins where AppLocker.isRealWindow(w) {
+                var id: CGWindowID = 0
+                if _AXUIElementGetWindow(w, &id) == .success, id != 0 { ids.insert(id) }
+            }
+        }
+        return ids
+    }
+
     private static func isRealWindow(_ w: AXUIElement) -> Bool {
         var v: CFTypeRef?
         guard AXUIElementCopyAttributeValue(w, kAXSizeAttribute as CFString, &v) == .success, let s = v,
@@ -260,6 +288,7 @@ final class AppLocker {
         Log.info("app lock: relocking all (\(reason)): \(unlocked.keys.sorted())")
         unlocked.removeAll()
         hadWindow.removeAll()
+        axWindowIDs.removeAll(); glitchSince.removeAll(); lastGhostNote.removeAll()
         for b in Array(axObservers.keys) { unobserve(b) }
         enforce()
         onChange?()
@@ -361,6 +390,7 @@ final class AppLocker {
         hadWindow.remove(b)
         awayOnOtherSpace.remove(b)
         visibleWindowIDs[b] = nil
+        axWindowIDs[b] = nil; glitchSince[b] = nil; lastGhostNote[b] = nil
         unobserve(b)
         zeroSince[b] = nil
         lastWindowCount[b] = nil
@@ -476,9 +506,13 @@ final class AppLocker {
                     lastWindowCount[b] = n
                 }
                 if n > 0 {
-                    let vis = onScreenWindowIDs(app)
+                    let ax = currentAXWindowIDs(app)
+                    axWindowIDs[b, default: []].formUnion(ax)
+                    var vis = onScreenWindowIDs(app)
+                    if !ax.isEmpty { vis.formIntersection(ax) }   // leave out leftover boxes
                     if !vis.isEmpty { visibleWindowIDs[b] = vis }
                 }
+                if n > 0 { glitchSince[b] = nil }
                 if n > 0 && (lastWindowCount[b] ?? 0) == 0 && windowAppearedAt[b].map({ Date().timeIntervalSince($0) > 0.5 }) ?? true {
                     windowAppearedAt[b] = Date()
                 }
@@ -488,11 +522,27 @@ final class AppLocker {
                     hadWindow.insert(b); zeroSince[b] = nil
                     continue
                 }
-                if n == 0, hadWindow.contains(b), !onScreenWindowIDs(app).isEmpty {
+                if n == 0, hadWindow.contains(b) {
                     // Accessibility says no windows, the window server still shows one: a glitch
-                    // (seen with WhatsApp right after opening), not a close.
-                    if zeroSince[b] == nil { Log.info("app lock: \(b) reports 0 windows but one is still on screen → ignoring") }
-                    continue
+                    // (seen with WhatsApp right after opening), not a close. Only windows that
+                    // Accessibility listed before count, and only for a while.
+                    let onScreen = onScreenWindowIDs(app)
+                    let known = axWindowIDs[b] ?? []
+                    let real = known.isEmpty ? onScreen : onScreen.intersection(known)
+                    let ghosts = onScreen.subtracting(real)
+                    if lastGhostNote[b] != ghosts {
+                        lastGhostNote[b] = ghosts
+                        if !ghosts.isEmpty { Log.info("app lock: \(b) has \(ghosts.count) window(s) on screen that aren't real windows (empty leftovers) → not counted") }
+                    }
+                    let since = glitchSince[b] ?? Date()
+                    if !real.isEmpty && Date().timeIntervalSince(since) < AppLocker.glitchLimit {
+                        if glitchSince[b] == nil { Log.info("app lock: \(b) reports 0 windows but one is still on screen → ignoring") }
+                        glitchSince[b] = since
+                        continue
+                    }
+                    if !real.isEmpty && glitchSince[b] != nil && zeroSince[b] == nil {
+                        Log.info("app lock: \(b) still reports 0 windows after \(Int(AppLocker.glitchLimit)) s → treating as closed")
+                    }
                 }
                 if n == 0, hadWindow.contains(b), zeroSince[b] == nil, isOnAnotherDesktop(app) {
                     if !awayOnOtherSpace.contains(b) { Log.info("app lock: \(b) has no windows here but its window is on another desktop → not relocking") }
@@ -591,6 +641,7 @@ final class AppLocker {
             self.unlockedAt[b] = Date()
             self.hadWindow.remove(b)
             self.shield.remove(b)
+            self.axWindowIDs[b] = nil; self.glitchSince[b] = nil; self.lastGhostNote[b] = nil
             self.fighting.remove(b)
             self.recentHides[b] = nil
             self.observe(app, b)

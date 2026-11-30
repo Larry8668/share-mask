@@ -303,6 +303,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self?.screensChanged() }
         }
+        // Capture can fail while the screens are asleep; try again as soon as they wake.
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            Log.info("screens woke up")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { self?.pipeline?.retryCaptureNow("screens woke up"); self?.refreshMenu() }
+        }
         welcome.onOpenMenu = { [weak self] in self?.menuBar.openMenu() }
         welcome.onFinished = { [weak self] in self?.mainWindow.show() }
         wireModelActions()
@@ -1343,6 +1348,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// A new external screen appeared → offer to present to it. A presented screen vanished → stop.
     private func screensChanged() {
+        pipeline?.retryCaptureNow("screens changed")
         let externals = AppDelegate.externalScreens()
         if let p = pipeline, let tv = p.output.tv, !externals.contains(where: { $0.id == tv }) {
             Log.warn("presentation screen \(tv) disconnected")
@@ -1518,6 +1524,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "present-extend", "present-mirror":
             if let tv = AppDelegate.externalScreens().first { present(tv: tv.id, mirror: action == "present-mirror") }
         case "stop-present": stopPresenting()
+        case "sim-display-sleep": pipeline?.simulateDisplaySleepForTesting(failures: 3)
+        case "sim-display-sleep-long": pipeline?.simulateDisplaySleepForTesting(failures: 1000)
+        case "sim-wake": pipeline?.failStartsForTesting = 0; pipeline?.retryCaptureNow("screens woke up (test)")
+        case "pipeline-state": Log.info("test: pipeline state \(pipeline.map { "\($0.state)" } ?? "none") output \(pipeline.map { "\($0.output)" } ?? "-")")
         case "lock-setup-demo":  // test: a few locked apps for screenshots
             locker.update { $0.enabled = true; $0.apps = [AppDelegate.testAppID, "com.apple.Notes", "com.apple.Photos"]; $0.keepAlive = false }
         case "lock-setup":       // test: throwaway password, lock TextEdit, App lock on
@@ -1562,6 +1572,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             locker.update { $0.enabled = true; $0.apps = ["dev.sharemask.familytest"]; $0.relockMinutes = 60; $0.keepAlive = false }
         case "activate-family": NSRunningApplication.runningApplications(withBundleIdentifier: "dev.sharemask.familytest").first?.activate()
         case "lock-family-now": locker.lockNow("dev.sharemask.familytest")
+        case "lock-setup-ghost":   // test: lock a stand-in that leaves an empty box Accessibility doesn't list (WhatsApp after a wa.me link)
+            setLockPassword("test1234")
+            locker.update { $0.enabled = true; $0.apps = ["dev.sharemask.ghosttest"]; $0.relockMinutes = 60; $0.keepAlive = false }
+        case "activate-ghost": NSRunningApplication.runningApplications(withBundleIdentifier: "dev.sharemask.ghosttest").first?.activate()
         case "lock-setup-steam":   // test on the owner's real Steam (test store; lock-teardown undoes it)
             setLockPassword("test1234")
             locker.update { $0.enabled = true; $0.apps = ["com.valvesoftware.steam"]; $0.relockMinutes = 60; $0.keepAlive = false }

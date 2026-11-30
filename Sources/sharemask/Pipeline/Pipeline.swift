@@ -73,7 +73,7 @@ final class Pipeline {
                     else { self.state = .starting; Task { await self.startCapture() } }
                 } else if self.captureWanted, wasActive {
                     Task { await self.startCapture() }
-                } else if !self.captureWanted, self.state == .running || self.state == .starting || wasActive {
+                } else if !self.captureWanted, self.state == .running || self.state == .starting || wasActive || self.isError {
                     self.enterWaitingForMeeting()
                 }
             }
@@ -368,6 +368,8 @@ final class Pipeline {
         case .waitingForWatcher where captureWanted:
             state = .starting
             Task { await startCapture() }
+        case .error where captureWanted:
+            retryCaptureNow("a share started")
         case .running where !captureWanted, .starting where !captureWanted:
             let cap = capture
             capture = nil
@@ -530,17 +532,28 @@ final class Pipeline {
             DispatchQueue.main.async { self.handleStreamStopped(error) }
         }
         do {
+            if await MainActor.run(body: { () -> Bool in
+                guard self.failStartsForTesting > 0 else { return false }
+                self.failStartsForTesting -= 1; return true
+            }) { throw SimulatedCaptureFailure() }
             try await cap.start { [weak self] buffer, pts in self?.ingest(buffer, pts) }
             capture = cap
             restartAttempts = 0
             captureStartedAt = FrameClock.hostSeconds()
             DispatchQueue.main.async { self.state = .running }
         } catch {
-            DispatchQueue.main.async {
-                self.state = .error("\(error)")
-                if case CaptureError.permissionDenied = error { self.schedulePermissionRetry() }
-            }
             Log.error("capture start failed: \(error)")
+            DispatchQueue.main.async {
+                if case CaptureError.permissionDenied = error {
+                    self.state = .error("\(error)")
+                    self.schedulePermissionRetry()
+                } else {
+                    // Screen asleep / mid-reconfiguration ("Display 1 is not available for capture"
+                    // right after a display sleep): keep retrying. It used to give up here and stay
+                    // stuck until relaunch.
+                    self.scheduleCaptureRetry("capture start failed: \(error)")
+                }
+            }
         }
     }
 
@@ -594,13 +607,24 @@ final class Pipeline {
             state = .starting
             return
         }
+        scheduleCaptureRetry("capture stopped: \(error.map { "\($0)" } ?? "unknown")")
+    }
+
+    /// Retries capture with backoff (1, 2, 4, 8, then every 10 s) for as long as it's wanted.
+    private func scheduleCaptureRetry(_ why: String) {
         restartAttempts += 1
         let delay = min(10, pow(2.0, Double(restartAttempts - 1)))
         let gen = generation
-        state = .error("capture stopped: \(error.map { "\($0)" } ?? "unknown"); retrying in \(Int(delay)) s")
+        state = .error("\(why); retrying in \(Int(delay)) s")
+        Log.info("capture retry #\(restartAttempts) in \(Int(delay)) s")
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-            guard let self = self, gen == self.generation, self.capture == nil, self.isError, self.captureWanted else {
+            guard let self = self, gen == self.generation, self.capture == nil, self.isError else {
                 Log.info("capture retry dropped (plan changed)")
+                return
+            }
+            guard self.captureWanted else {
+                Log.info("capture retry: no longer needed → standby")
+                self.enterWaitingForMeeting()
                 return
             }
             self.state = .starting
@@ -608,11 +632,23 @@ final class Pipeline {
         }
     }
 
+    /// Displays woke up / changed while capture was failing: try again now instead of waiting.
+    func retryCaptureNow(_ why: String) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard isError, capture == nil, permissionAttempts == 0, CGPreflightScreenCaptureAccess() else { return }
+        guard captureWanted else { Log.info("capture: \(why), not needed → standby"); enterWaitingForMeeting(); return }
+        Log.info("capture: \(why) → retrying now")
+        restartAttempts = 0
+        state = .starting
+        Task { await startCapture() }
+    }
+
     /// Source display changed size (resolution/scaling): restart capture at the new size. The
     /// virtual display is never resized (invariant 2); the presenter letterboxes instead.
 
     func sourceDisplayChanged() {
         lastReconfigAt = FrameClock.hostSeconds()
+        defer { retryCaptureNow("displays changed") }
         if output == .proxy, !DisplayLayout.realDisplays(excluding: nil).contains(source.id) {
             fallBackToMainScreen()
             return
@@ -726,6 +762,16 @@ final class Pipeline {
 
     func regionsForTesting() -> [PixelRegion] { currentRegions() }
 
+    /// Test hook: what a display sleep does — the stream stops, then the next `failures` starts fail.
+    var failStartsForTesting = 0
+    func simulateDisplaySleepForTesting(failures: Int) {
+        guard state == .running, let cap = capture else { Log.error("test: capture not running"); return }
+        failStartsForTesting = failures
+        capture = nil
+        Task { await cap.stop() }
+        handleStreamStopped(SimulatedCaptureFailure())
+    }
+
     private func currentRegions() -> [PixelRegion] {
         lock.lock()
         let cfg = _config, enabled = _regionsEnabled, demo = _demoRegions
@@ -763,3 +809,5 @@ final class Pipeline {
         rerenderTimer = t
     }
 }
+
+struct SimulatedCaptureFailure: Error, CustomStringConvertible { var description: String { "simulated: display not available for capture" } }

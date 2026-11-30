@@ -31,3 +31,11 @@ your cursor.
 
 ---
 [← Back to the README](../README.md)
+
+## If the screen sleeps
+
+When the display sleeps (or the projector drops the signal), macOS stops screen capture. sharemask
+keeps retrying (after 1, 2, 4 and 8 s, then every 10 s) and tries again as soon as the screens wake,
+so the masked picture comes back by itself. It used to give up after one failed retry and stay
+stuck until relaunch.
+

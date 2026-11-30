@@ -56,6 +56,9 @@ Lock apps on your own screen, so someone using your unlocked Mac can't open them
 - **Apps with invisible windows.** When an app's last real window closes, it relocks. Tiny windows
   (under 40×40) don't count: Steam keeps an invisible 1×1 window open the whole time, which hid
   every close.
+- **Leftover empty windows.** Only windows that macOS Accessibility lists as the app's windows count.
+  WhatsApp can leave empty frosted boxes on screen (after opening a wa.me link) that aren't real
+  windows; they no longer keep it unlocked. Locking hides them along with the app.
 - **Apps whose window comes from a helper.** Steam's store and library window belongs to a background
   process, "Steam Helper" (`com.valvesoftware.steam.helper`), which macOS won't hide. A helper whose
   bundle ID extends a locked app's (`<app id>.<something>`) counts as that app:
